@@ -11,6 +11,7 @@ from src.core.exceptions import register_exception_handlers
 from src.core.logging import get_logger, setup_logging
 from src.infra.cache import close_redis
 from src.infra.database import close_connection
+from src.infra.middleware.query_counter import QueryCounterMiddleware
 
 logger = get_logger(__name__)
 
@@ -40,6 +41,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Query counter middleware — logs N+1 suspects, attaches X-Query-Count header
+app.add_middleware(QueryCounterMiddleware)
 
 # Register global exception handlers
 register_exception_handlers(app)

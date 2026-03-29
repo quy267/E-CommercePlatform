@@ -28,5 +28,5 @@ celery_app.conf.update(
     task_max_retries=3,
 )
 
-# Task autodiscovery — modules added as domains are implemented
-# celery_app.autodiscover_tasks(["src.notifications"], force=True)  # Phase 9
+# Task autodiscovery — notifications module provides async email tasks
+celery_app.autodiscover_tasks(["src.notifications"], force=True)
