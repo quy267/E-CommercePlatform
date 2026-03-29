@@ -47,13 +47,19 @@ register_exception_handlers(app)
 # Include domain routers
 from src.auth.router import router as auth_router  # noqa: E402
 from src.cart.router import router as cart_router  # noqa: E402
+from src.inventory.router import router as inventory_router  # noqa: E402
 from src.orders.router import router as orders_router  # noqa: E402
+from src.payments.router import router as payments_router  # noqa: E402
 from src.products.router import router as products_router  # noqa: E402
+from src.reviews.router import router as reviews_router  # noqa: E402
 
 app.include_router(auth_router)
 app.include_router(products_router)
 app.include_router(cart_router)
 app.include_router(orders_router)
+app.include_router(inventory_router)
+app.include_router(payments_router)
+app.include_router(reviews_router)
 
 
 @app.get("/health")

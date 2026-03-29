@@ -22,6 +22,8 @@ class Settings(BaseSettings):
     # Stripe — no defaults; must be configured via environment
     STRIPE_SECRET_KEY: str = ""
     STRIPE_WEBHOOK_SECRET: str = ""
+    STRIPE_SUCCESS_URL: str = "http://localhost:3000/checkout/success"
+    STRIPE_CANCEL_URL: str = "http://localhost:3000/checkout/cancel"
 
     # SMTP
     SMTP_HOST: str = "smtp.gmail.com"
