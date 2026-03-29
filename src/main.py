@@ -1,0 +1,51 @@
+"""FastAPI application entry point."""
+
+from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator
+
+from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
+
+from src.core.config import settings
+from src.core.exceptions import register_exception_handlers
+from src.core.logging import get_logger, setup_logging
+from src.infra.cache import close_redis
+from src.infra.database import close_connection
+
+logger = get_logger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Application lifespan: startup and shutdown events."""
+    setup_logging()
+    logger.info("Application starting up")
+    yield
+    logger.info("Application shutting down")
+    await close_connection()
+    await close_redis()
+
+
+app = FastAPI(
+    title="E-Commerce Platform API",
+    version="0.1.0",
+    lifespan=lifespan,
+)
+
+# CORS middleware
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=settings.CORS_ORIGINS,
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# Register global exception handlers
+register_exception_handlers(app)
+
+
+@app.get("/health")
+async def health_check() -> dict[str, str]:
+    """Health check endpoint."""
+    return {"status": "healthy"}
