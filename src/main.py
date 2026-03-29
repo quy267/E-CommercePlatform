@@ -44,6 +44,11 @@ app.add_middleware(
 # Register global exception handlers
 register_exception_handlers(app)
 
+# Include domain routers
+from src.auth.router import router as auth_router  # noqa: E402
+
+app.include_router(auth_router)
+
 
 @app.get("/health")
 async def health_check() -> dict[str, str]:
