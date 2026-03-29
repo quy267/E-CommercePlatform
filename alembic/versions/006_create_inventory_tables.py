@@ -1,7 +1,7 @@
 """Create inventory table.
 
 Revision ID: 006
-Revises: 004
+Revises: 005
 Create Date: 2026-03-29
 """
 
@@ -9,7 +9,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = "006"
-down_revision = "004"
+down_revision = "005"
 branch_labels = None
 depends_on = None
 

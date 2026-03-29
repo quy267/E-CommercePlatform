@@ -27,7 +27,9 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     full_name: Mapped[str] = mapped_column(String(255), nullable=False)
     role: Mapped[UserRole] = mapped_column(
-        SQLAlchemyEnum(UserRole), default=UserRole.CUSTOMER, nullable=False
+        SQLAlchemyEnum(UserRole, values_callable=lambda e: [m.value for m in e]),
+        default=UserRole.CUSTOMER,
+        nullable=False,
     )
     is_active: Mapped[bool] = mapped_column(default=True)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
