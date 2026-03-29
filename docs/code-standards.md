@@ -1,198 +1,358 @@
 # Code Standards
 
 ## Language & Framework
-- **Python 3.11+** with type hints required
-- **FastAPI** for HTTP routing
-- **async/await** everywhere — no blocking calls
-- **Pydantic v2** for request/response schemas
+- **Python 3.11+** with type hints (100% coverage required)
+- **FastAPI** for async HTTP routing
+- **async/await** exclusively — no blocking calls in routes
+- **Pydantic v2** for request/response validation
+- **SQLAlchemy 2.0** with async driver (asyncpg)
 
 ## Project Structure
 
-Domain-driven architecture. Each domain contains:
+**Domain-driven clean architecture.** Each domain is self-contained:
+
 ```
-src/domains/{domain}/
-├── router.py       # FastAPI router with endpoints
+src/{domain}/
+├── router.py       # FastAPI router, 1-2 endpoints each
 ├── schemas.py      # Pydantic request/response models
 ├── models.py       # SQLAlchemy ORM models
-├── service.py      # Business logic
-├── repository.py   # Data access layer
-├── dependencies.py # FastAPI dependency injection
-└── tasks.py        # (Optional) Celery tasks
+├── service.py      # Business logic, orchestration
+├── repository.py   # Data access (queries, mutations)
+├── dependencies.py # FastAPI Depends() factories
+└── tasks.py        # (Optional) Celery background tasks
 ```
 
-Shared infrastructure:
+**Shared infrastructure:**
 ```
 src/
-├── core/           # config, exceptions, logging, security
-├── infra/          # database, cache, celery, migrations
-└── main.py         # FastAPI app entry point
+├── core/           # config, exceptions, logging, security (194 LOC)
+├── infra/          # database, cache, celery, middleware (183 LOC)
+└── main.py         # FastAPI app, lifespan, routes
 ```
 
 ## Naming Conventions
-- **Files/modules:** `snake_case` (e.g., `user_service.py`, `order_router.py`)
-- **Classes:** `PascalCase` (e.g., `UserService`, `CreateOrderSchema`)
-- **Functions:** `snake_case` (e.g., `get_user_by_id()`, `process_payment()`)
-- **Constants:** `UPPER_SNAKE_CASE` (e.g., `MAX_RETRY_COUNT = 3`)
-- **Database tables:** `snake_case` (e.g., `users`, `order_items`)
 
-## Database
+| Entity | Format | Example |
+|--------|--------|---------|
+| Files/modules | snake_case | `user_service.py`, `order_router.py` |
+| Classes | PascalCase | `UserService`, `CreateOrderSchema` |
+| Functions/methods | snake_case | `get_user_by_id()`, `process_payment()` |
+| Constants | UPPER_SNAKE_CASE | `MAX_RETRY_COUNT = 3`, `JWT_EXPIRE_MINUTES = 60` |
+| Database tables | snake_case | `users`, `order_items`, `cart` |
+| Enum values | UPPER_SNAKE_CASE | `UserRole.ADMIN`, `OrderStatus.PENDING` |
 
-### SQLAlchemy 2.0 Async
-- Use `AsyncSession` for all DB operations
-- `expire_on_commit=False` in session factory (prevents implicit I/O)
-- Pool size = 20, max_overflow = 0, pre_ping = True, recycle = 3600s
-- Driver: **asyncpg** (PostgreSQL only)
+## Database Patterns
 
-### No Lazy Loading
-Always use `selectinload()` for relationships:
+### SQLAlchemy 2.0 Async (asyncpg driver)
+```python
+# Always use AsyncSession (never blocking)
+async def get_users(session: AsyncSession) -> list[User]:
+    stmt = select(User)
+    result = await session.execute(stmt)
+    return result.scalars().all()
+```
+
+**Connection pool:** 20 connections, max_overflow=0, pre_ping=True, recycle=3600s
+
+### Prevent Implicit I/O: expire_on_commit=False
+```python
+# Session factory configured with expire_on_commit=False
+# User attributes remain accessible after session closes
+async with get_session() as session:
+    user = await repo.get_user(user_id)
+    # User.email works even after session exits
+```
+
+### No Lazy Loading: Always Use selectinload()
 ```python
 from sqlalchemy.orm import selectinload
 from sqlalchemy import select
 
-stmt = select(User).options(selectinload(User.orders))
+# WRONG: Causes implicit I/O on lazy load
+stmt = select(Product)
+# product.category triggers implicit query
+
+# CORRECT: Eager load relationships
+stmt = select(Product).options(selectinload(Product.category))
 result = await session.execute(stmt)
-users = result.scalars().all()
+products = result.scalars().all()
+# product.category is pre-loaded, no implicit I/O
 ```
 
 ### Migrations (Alembic)
-- Async engine: `sqlalchemy.ext.asyncio.AsyncEngine`
-- Auto-generate migrations: `alembic revision --autogenerate -m "message"`
-- Migrations run in Docker `migrate` service before web starts
+```bash
+# Auto-generate migration
+alembic revision --autogenerate -m "add users table"
 
-## FastAPI & Dependency Injection
+# Migrate (runs in Docker migrate service)
+alembic upgrade head
+```
+- Async engine configured in `alembic/env.py`
+- Runs automatically on Docker startup
+- 7 existing migrations (001-007)
 
-### Route Design
-- Async route handlers only
-- Use `Depends()` for all dependencies:
-  ```python
-  @router.get("/users/{user_id}")
-  async def get_user(user_id: int, session: AsyncSession = Depends(get_session)):
-      # get_session from src.infra.database
-  ```
-- Return Pydantic schemas, not ORM models
-- Validate input with schemas
+## FastAPI & HTTP Patterns
+
+### Route Handlers (Async Only)
+```python
+from fastapi import Router, Depends, HTTPException
+from src.infra.database import get_session
+
+router = Router(prefix="/products", tags=["products"])
+
+@router.get("/{product_id}")
+async def get_product(
+    product_id: int,
+    session: AsyncSession = Depends(get_session),
+    current_user: User = Depends(get_current_user),
+) -> ProductSchema:
+    repo = ProductRepository(session)
+    product = await repo.get_by_id(product_id)
+    if not product:
+        raise NotFoundException(detail="Product not found")
+    return ProductSchema.model_validate(product)
+```
+
+### Dependency Injection Chain
+```python
+# Lowest-level dependencies
+async def get_session() -> AsyncSession:
+    # From infra.database
+
+# Mid-level dependencies
+async def get_current_user(
+    token: str = Depends(oauth2_scheme),
+    session: AsyncSession = Depends(get_session),
+) -> User:
+    # From auth.dependencies
+
+# Route-level dependencies
+@router.get("/me")
+async def get_profile(
+    current_user: User = Depends(get_current_user),
+) -> UserSchema:
+    return UserSchema.model_validate(current_user)
+```
 
 ### Exception Handling
-- Raise `AppException` subclasses (in `src.core.exceptions`)
-- Global handlers convert to JSON responses
-- Status codes: 404 (not found), 401 (unauthorized), 403 (forbidden), 400 (bad request), 409 (conflict)
-
-### Error Responses
 ```python
+from src.core.exceptions import (
+    NotFoundException,          # 404
+    UnauthorizedException,     # 401
+    ForbiddenException,        # 403
+    BadRequestException,       # 400
+    ConflictException,         # 409
+    AppException,              # Base class
+)
+
+# Raise subclasses (global handler converts to JSON)
+if not user:
+    raise NotFoundException(detail="User not found")
+
+if user.is_banned:
+    raise ForbiddenException(detail="Account disabled")
+
+# Error response format
 {"detail": "User not found"}
 ```
 
 ## Schemas (Pydantic v2)
 
-### Structure
 ```python
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ConfigDict
 
+# Request schema
 class CreateUserSchema(BaseModel):
     email: str = Field(..., min_length=1)
     password: str = Field(..., min_length=8)
 
+# Response schema (from_attributes=True for ORM mapping)
 class UserSchema(BaseModel):
     id: int
     email: str
+    role: str
+    created_at: datetime
 
     model_config = ConfigDict(from_attributes=True)
+
+# Naming convention
+# - Request: Create{Entity}Schema, Update{Entity}Schema
+# - Response: {Entity}Schema (read-only)
 ```
 
-- Request schemas: `Create{Entity}Schema`, `Update{Entity}Schema`
-- Response schemas: `{Entity}Schema` (read-only)
-- Always set `from_attributes=True` for ORM mapping
+## Testing Standards
 
-## Testing
+### Framework Stack
+- **pytest + pytest-asyncio** — Async test runner
+- **httpx.AsyncClient** — Async HTTP client for routes
+- **aiosqlite** — Test database (separate from production)
+- **Fixtures** — Per-test database isolation, factories
 
-### Framework
-- **pytest + pytest-asyncio + httpx.AsyncClient**
-- Test database: SQLite with aiosqlite
-- Test fixtures in `tests/fixtures/`
-- Coverage target: **90%+**
-
-### Structure
+### Test Organization
 ```
 tests/
-├── conftest.py           # Fixtures (session, client, db)
+├── conftest.py                    # Global fixtures
 ├── fixtures/
-│   ├── __init__.py
-│   ├── auth_fixtures.py
-│   └── user_fixtures.py
-├── test_health.py
-├── test_{domain}_integration.py
-└── test_{domain}_unit.py
+│   ├── auth_fixtures.py           # create_user, create_tokens
+│   ├── product_fixtures.py        # create_product, create_category
+│   ├── order_fixtures.py          # create_order, create_cart
+│   └── payment_fixtures.py        # mock Stripe responses
+├── test_auth_unit.py              # Service logic (mocked repos)
+├── test_auth_integration.py       # Route → DB → Response
+├── test_products_unit.py
+├── test_products_integration.py
+└── test_e2e_user_flow.py          # Full workflows
 ```
 
-### TDD Approach
+### TDD Workflow
 1. Write failing test
-2. Implement feature
-3. Test passes
+2. Implement feature (minimal code)
+3. Verify test passes
 4. Refactor if needed
-5. No disabled tests
+5. Never disable tests
+6. Target: 90%+ coverage per domain
 
-### Async Testing
+### Async Test Example
 ```python
 @pytest.mark.asyncio
-async def test_create_user(client: AsyncClient, db_session: AsyncSession):
-    response = await client.post("/users", json={"email": "user@test.com"})
+async def test_create_user(
+    async_client: AsyncClient,
+    db_session: AsyncSession,
+):
+    # Arrange
+    payload = {"email": "user@test.com", "password": "SecurePass123"}
+
+    # Act
+    response = await async_client.post("/auth/register", json=payload)
+
+    # Assert
     assert response.status_code == 201
+    user = await db_session.execute(
+        select(User).filter(User.email == "user@test.com")
+    )
+    assert user.scalar_one_or_none() is not None
 ```
 
-## Task Queue (Celery)
+### Query Counter Middleware
+```python
+# Detects N+1 queries in integration tests
+# QueryCounterMiddleware logs query count per request
+# Assertion: assert X_QUERY_COUNT <= 5 in test
+
+async def test_list_products(async_client: AsyncClient):
+    response = await async_client.get("/products")
+    query_count = int(response.headers.get("X-Query-Count", 0))
+    assert query_count <= 3  # Expect max 3 queries
+```
+
+## Celery Background Tasks
 
 ### Configuration
-- Broker & backend: Redis (same URL)
-- Serializer: JSON (no pickle)
-- Acks late: true (acknowledge after completion)
-- Worker prefetch: 1 (serial processing)
-- Max retries: 3, retry delay: 60s
+- **Broker & backend:** Redis (same URL)
+- **Serializer:** JSON (no pickle)
+- **Acks late:** true (acknowledge after completion)
+- **Max retries:** 3 with exponential backoff
+- **Worker prefetch:** 1 (serial processing per worker)
 
 ### Task Definition
 ```python
-# src/domains/{domain}/tasks.py
+# src/{domain}/tasks.py
 from src.infra.celery_app import celery_app
 
 @celery_app.task(bind=True, max_retries=3)
-def send_notification(self, user_id: int):
+def send_welcome_email(self, user_id: int):
     try:
-        # Sync SQLAlchemy at async boundary
-        pass
-    except Exception as exc:
+        # Sync code at worker boundary
+        user = User.query.get(user_id)
+        send_smtp(user.email, "Welcome!")
+    except SMTPException as exc:
+        # Retry with exponential backoff
         self.retry(exc=exc, countdown=60)
+
+# Route triggers task asynchronously
+send_welcome_email.delay(user_id=123)
 ```
 
 ## Code Quality
 
-### Linting & Formatting
-- Ruff: `select = ["E", "F", "I", "N", "W"]`, ignore E501
-- No print statements — use logging
-- Target: Python 3.11+
+### Type Hints (100% coverage required)
+```python
+from typing import Optional
+from datetime import datetime
 
-### Logging
+# Functions
+async def get_user(user_id: int) -> Optional[User]:
+    pass
+
+# Collections
+users: list[User] = []
+user_map: dict[int, User] = {}
+
+# Return types always specified
+async def process_order(order_id: int) -> OrderSchema:
+    pass
+```
+
+### Logging (No print statements)
 ```python
 from src.core.logging import get_logger
+
 logger = get_logger(__name__)
-logger.info("User created: %s", user_id)
+
+# Structured logging with context
+logger.info("User registered", extra={"user_id": 123, "email": email})
+logger.warning("Payment retry #%d", attempt)
+logger.error("Database error", exc_info=True)
 ```
 
 ### Error Handling
-- Use try/catch for external calls (HTTP, DB, payments)
-- Never swallow exceptions silently
-- Log before re-raising
+```python
+# Try/catch for external services (HTTP, DB, payments)
+try:
+    session = stripe.checkout.Session.create(...)
+except stripe.error.StripeError as e:
+    logger.error("Stripe error: %s", e)
+    raise BadRequestException(detail="Payment processing failed")
 
-## Commit & Git
+# Never swallow exceptions silently
+# Always log before re-raising
+```
+
+## Linting & Formatting
+
+### Ruff Configuration (pyproject.toml)
+```toml
+[tool.ruff]
+select = ["E", "F", "I", "N", "W"]  # Errors, Warnings, Imports, Naming
+ignore = ["E501"]                   # Line too long
+target-version = "py311"
+```
+
+## Commit Messages
 
 ### Format
-- Conventional commits: `feat:`, `fix:`, `refactor:`, `test:`, `docs:`
-- Keep commits focused on one logical change
-- No AI references in messages
+- **Type:** `feat:`, `fix:`, `refactor:`, `test:`, `docs:`, `chore:`
+- **Scope:** `(domain)` e.g., `feat(products): add FTS search`
+- **Message:** Imperative, present tense, lowercase
+- **No AI references** in commit history
 
-### Pre-Commit
-- Run ruff linting
-- Run pytest (must pass)
-- No confidential data (.env, keys, credentials)
+### Examples
+```
+feat(auth): implement JWT token refresh
+fix(orders): prevent double-charge on webhook retry
+test(payments): add Stripe webhook signature validation
+docs(system-architecture): update async flow diagram
+refactor(products): extract search logic to service
+```
+
+## Performance Rules
+
+- **N+1 prevention:** selectinload() on all relationships
+- **Pagination:** Cursor-based for large result sets (1000+)
+- **Caching:** Redis for sessions, product data (5 min TTL)
+- **Batch operations:** Bulk insert/update when possible
+- **Query assertions:** Integration tests assert query count
 
 ---
 
-**Last Updated:** 2026-03-29 | **Status:** Phase 1 Foundation
+**Last Updated:** 2026-03-29 | **Version:** 1.0.0 | **Status:** Complete
