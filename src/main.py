@@ -46,8 +46,10 @@ register_exception_handlers(app)
 
 # Include domain routers
 from src.auth.router import router as auth_router  # noqa: E402
+from src.products.router import router as products_router  # noqa: E402
 
 app.include_router(auth_router)
+app.include_router(products_router)
 
 
 @app.get("/health")
