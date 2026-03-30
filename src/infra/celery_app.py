@@ -1,5 +1,7 @@
 """Celery application configuration with Redis broker and backend."""
 
+import os
+
 from celery import Celery
 
 from src.core.config import settings
@@ -26,6 +28,9 @@ celery_app.conf.update(
     # Retry defaults
     task_default_retry_delay=60,
     task_max_retries=3,
+    # Eager mode: run tasks synchronously without broker (set by test conftest)
+    task_always_eager=os.environ.get("CELERY_TASK_ALWAYS_EAGER", "false").lower() == "true",
+    task_eager_propagates=True,
 )
 
 # Task autodiscovery — notifications module provides async email tasks

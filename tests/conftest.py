@@ -1,11 +1,20 @@
 """Root pytest configuration with async fixtures."""
 
-import pytest
-from httpx import ASGITransport, AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+import os
 
-from src.infra.database import Base, get_session
-from src.main import app
+# Set test env vars BEFORE any app imports (Settings is created at import time)
+os.environ.setdefault("SECRET_KEY", "test-secret-key-do-not-use-in-prod")
+os.environ.setdefault("STRIPE_SECRET_KEY", "sk_test_placeholder")
+os.environ.setdefault("STRIPE_WEBHOOK_SECRET", "whsec_test_placeholder")
+os.environ.setdefault("RATE_LIMIT_ENABLED", "false")
+os.environ.setdefault("CELERY_TASK_ALWAYS_EAGER", "true")
+
+import pytest  # noqa: E402
+from httpx import ASGITransport, AsyncClient  # noqa: E402
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine  # noqa: E402
+
+from src.infra.database import Base, get_session  # noqa: E402
+from src.main import app  # noqa: E402
 
 # Per-test in-memory engine for perfect isolation
 _test_db_url = "sqlite+aiosqlite://"
