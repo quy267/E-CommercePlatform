@@ -13,21 +13,28 @@
 
 ```
 src/{domain}/
-├── router.py       # FastAPI router, 1-2 endpoints each
-├── schemas.py      # Pydantic request/response models
-├── models.py       # SQLAlchemy ORM models
-├── service.py      # Business logic, orchestration
-├── repository.py   # Data access (queries, mutations)
-├── dependencies.py # FastAPI Depends() factories
-└── tasks.py        # (Optional) Celery background tasks
+├── router.py          # FastAPI router, rate-limited endpoints
+├── schemas.py         # Pydantic request/response models (with Field constraints)
+├── models.py          # SQLAlchemy ORM models
+├── service.py         # Business logic, orchestration, ownership checks
+├── repository.py      # Data access (queries with selectinload, mutations)
+├── dependencies.py    # FastAPI Depends() factories (injected repos)
+├── tasks.py           # (Optional) Celery background tasks
+└── webhook_handlers.py # (Optional) Webhook processing logic
 ```
 
 **Shared infrastructure:**
 ```
 src/
-├── core/           # config, exceptions, logging, security (194 LOC)
-├── infra/          # database, cache, celery, middleware (183 LOC)
-└── main.py         # FastAPI app, lifespan, routes
+├── core/              # config (fail-fast validators), exceptions, logging, security, rate_limit (220 LOC)
+├── infra/
+│   ├── database.py    # AsyncSession factory, expire_on_commit=False
+│   ├── cache.py       # Redis pooling
+│   ├── celery_app.py  # Celery config, task discovery
+│   ├── model_events.py # SQLAlchemy before_flush hooks (auto updated_at)
+│   └── middleware/
+│       └── query_counter.py # Pure ASGI query logging
+└── main.py            # FastAPI app, lifespan, security headers, middleware stack
 ```
 
 ## Naming Conventions
@@ -60,7 +67,7 @@ async def get_users(session: AsyncSession) -> list[User]:
 # User attributes remain accessible after session closes
 async with get_session() as session:
     user = await repo.get_user(user_id)
-    # User.email works even after session exits
+    # User.email works even after session exits (no lazy load)
 ```
 
 ### No Lazy Loading: Always Use selectinload()
@@ -70,13 +77,44 @@ from sqlalchemy import select
 
 # WRONG: Causes implicit I/O on lazy load
 stmt = select(Product)
-# product.category triggers implicit query
+# product.category triggers implicit query after transaction closes
 
 # CORRECT: Eager load relationships
 stmt = select(Product).options(selectinload(Product.category))
 result = await session.execute(stmt)
 products = result.scalars().all()
 # product.category is pre-loaded, no implicit I/O
+```
+
+### Before-Flush Hooks: Auto-Update Timestamps
+```python
+from datetime import datetime, timezone
+from sqlalchemy import event
+from sqlalchemy.orm import Session
+from src.infra.database import Base
+
+# Auto-update updated_at on any ORM mutation
+@event.listens_for(Base, "before_flush")
+def receive_before_flush(mapper, connection, target):
+    """Automatically update updated_at timestamp before flush."""
+    if hasattr(target, "updated_at"):
+        target.updated_at = datetime.now(timezone.utc)
+```
+
+### Atomic Deduplication: Idempotency Keys
+```python
+# Prevent double-processing on webhook retry
+class ProcessedEventRepository:
+    async def mark_processed(self, event_key: str) -> bool:
+        """Mark event as processed. Returns False if already processed."""
+        try:
+            processed_event = ProcessedEvent(event_key=event_key, processed_at=utcnow())
+            self.session.add(processed_event)
+            await self.session.flush()  # Atomic: unique constraint ensures one winner
+            return True
+        except IntegrityError:
+            await self.session.rollback()
+            return False  # Already processed
 ```
 
 ### Migrations (Alembic)
@@ -93,10 +131,12 @@ alembic upgrade head
 
 ## FastAPI & HTTP Patterns
 
-### Route Handlers (Async Only)
+### Route Handlers (Async + Rate Limited + IDOR Checks)
 ```python
-from fastapi import Router, Depends, HTTPException
+from fastapi import Router, Depends, Request, status
+from src.core.rate_limit import limiter
 from src.infra.database import get_session
+from src.auth.dependencies import get_current_active_user
 
 router = Router(prefix="/products", tags=["products"])
 
@@ -104,13 +144,106 @@ router = Router(prefix="/products", tags=["products"])
 async def get_product(
     product_id: int,
     session: AsyncSession = Depends(get_session),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_current_active_user),
 ) -> ProductSchema:
+    """Get product detail (no auth required, but user context optional)."""
     repo = ProductRepository(session)
     product = await repo.get_by_id(product_id)
     if not product:
         raise NotFoundException(detail="Product not found")
     return ProductSchema.model_validate(product)
+
+@router.post("/{order_id}/refund", status_code=200)
+@limiter.limit("10/minute")  # Rate limit sensitive operations
+async def refund_payment(
+    request: Request,
+    order_id: int,
+    current_user: User = Depends(require_admin),  # Admin-only
+    service: PaymentService = Depends(get_payment_service),
+) -> RefundResponse:
+    """Refund a payment (admin only, rate limited)."""
+    return await service.refund(order_id)
+
+@router.get("/payments/{order_id}")
+async def get_payment(
+    order_id: int,
+    current_user: User = Depends(get_current_active_user),
+    service: PaymentService = Depends(get_payment_service),
+) -> PaymentResponse:
+    """Get payment status. IDOR check: owner or admin only."""
+    is_admin = current_user.role == UserRole.ADMIN
+    return await service.get_payment_status(order_id, current_user.id, is_admin=is_admin)
+```
+
+**Security patterns:**
+- All sensitive endpoints use `get_current_active_user` (enforces authentication)
+- Ownership checks: compare `current_user.id` with resource owner
+- Admin-only endpoints use `require_admin` dependency
+- Rate limiting on login/register endpoints (slowapi)
+- No IDOR: service verifies user_id matches before returning resource
+
+### Async Password Hashing (Bcrypt via Thread Pool)
+```python
+import asyncio
+from src.core.security import hash_password, verify_password
+
+# Hash (offloaded to thread pool, non-blocking)
+hashed = await hash_password("MyPassword123")
+
+# Verify (offloaded to thread pool, non-blocking)
+is_valid = await verify_password("MyPassword123", hashed)
+
+# Internal sync functions (called via asyncio.to_thread)
+def _hash_password_sync(plain: str) -> str:
+    return bcrypt.hashpw(plain.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+def _verify_password_sync(plain: str, hashed: str) -> bool:
+    return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
+
+async def hash_password(plain: str) -> str:
+    return await asyncio.to_thread(_hash_password_sync, plain)
+
+async def verify_password(plain: str, hashed: str) -> bool:
+    return await asyncio.to_thread(_verify_password_sync, plain, hashed)
+```
+
+**Why:** Bcrypt is CPU-intensive. Offloading to thread pool keeps event loop responsive.
+
+### JWT Token Management (PyJWT)
+```python
+from jwt import encode, decode
+from jwt.exceptions import PyJWTError
+from src.core.config import settings
+
+def create_access_token(data: dict) -> str:
+    """Create 1-hour access token."""
+    to_encode = data.copy()
+    expire = datetime.now(timezone.utc) + timedelta(minutes=settings.ACCESS_TOKEN_EXPIRE_MINUTES)
+    to_encode.update({"exp": expire, "type": "access"})
+    return encode(to_encode, settings.SECRET_KEY, algorithm=settings.ALGORITHM)
+
+def decode_token(token: str) -> dict:
+    """Decode and validate JWT. Raises UnauthorizedException on failure."""
+    try:
+        payload = decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
+        return payload
+    except PyJWTError:
+        raise UnauthorizedException(detail="Invalid or expired token")
+```
+
+**Library choice:** PyJWT (industry standard) over python-jose (better maintenance, simpler API)
+
+### Rate Limiting (slowapi)
+```python
+from fastapi import Request
+from src.core.rate_limit import limiter
+
+@router.post("/login")
+@limiter.limit("5/minute")  # 5 requests per minute per IP
+async def login(request: Request, credentials: LoginSchema):
+    """Login endpoint with rate limiting."""
+    # Prevent brute force attacks
+    ...
 ```
 
 ### Dependency Injection Chain
@@ -156,15 +289,32 @@ if user.is_banned:
 {"detail": "User not found"}
 ```
 
-## Schemas (Pydantic v2)
+## Schemas (Pydantic v2 with Input Validation)
 
 ```python
 from pydantic import BaseModel, Field, ConfigDict
+from typing import Optional
 
-# Request schema
+# Request schema with constraints
 class CreateUserSchema(BaseModel):
-    email: str = Field(..., min_length=1)
-    password: str = Field(..., min_length=8)
+    email: str = Field(..., min_length=1, max_length=255)
+    password: str = Field(..., min_length=8, max_length=128)
+
+# Order request with address constraints
+class CreateOrderSchema(BaseModel):
+    shipping_address: str = Field(..., min_length=1, max_length=255)
+    billing_address: Optional[str] = Field(None, max_length=255)
+
+# Review schema with length limits
+class CreateReviewSchema(BaseModel):
+    rating: int = Field(..., ge=1, le=5)  # 1-5 rating
+    title: str = Field(..., min_length=1, max_length=500)
+    comment: str = Field(..., min_length=1, max_length=5000)
+
+# Cart item with quantity constraint
+class AddCartItemSchema(BaseModel):
+    product_id: int
+    quantity: int = Field(..., ge=1, le=1000)  # At least 1, max 1000
 
 # Response schema (from_attributes=True for ORM mapping)
 class UserSchema(BaseModel):
@@ -178,7 +328,15 @@ class UserSchema(BaseModel):
 # Naming convention
 # - Request: Create{Entity}Schema, Update{Entity}Schema
 # - Response: {Entity}Schema (read-only)
+# - Constraints: ge/le for numeric bounds, min_length/max_length for strings
 ```
+
+**Validation principles:**
+- All string inputs have max_length (prevent DoS)
+- Numeric quantities use ge (greater-equal) bounds (prevent negative/zero)
+- Email uses standard length limits (RFC 5321)
+- Text fields (addresses, comments) have reasonable maximums
+- Pydantic validates before endpoint logic (fail-fast)
 
 ## Testing Standards
 
@@ -272,6 +430,41 @@ def send_welcome_email(self, user_id: int):
 # Route triggers task asynchronously
 send_welcome_email.delay(user_id=123)
 ```
+
+## Search & Query Safety
+
+### ILIKE Wildcard Escaping (SQL Injection Prevention)
+```python
+# WRONG: User input "50%off" would match "50 items off", not literal "50%off"
+filters.append(Product.name.ilike(f"%{q}%"))
+
+# CORRECT: Escape SQL LIKE metacharacters
+escaped = q.replace("%", r"\%").replace("_", r"\_")
+term = f"%{escaped}%"
+filters.append(
+    or_(
+        Product.name.ilike(term, escape="\\"),      # Backslash as escape char
+        Product.description.ilike(term, escape="\\"),
+    )
+)
+```
+
+**Why:** SQL LIKE has special chars (`%` = any chars, `_` = single char). Without escaping, user search "50%" matches "500", "501", etc. Escaping ensures literal matching.
+
+### Email Template Safety (XSS Prevention)
+```python
+from html import escape
+
+# WRONG: User name "John<script>alert('xss')</script>" would inject JS
+body = f"<p>Welcome {user_name}!</p>"
+
+# CORRECT: Escape HTML special characters
+safe_name = escape(user_name)
+body = f"<p>Welcome {safe_name}!</p>"
+# Output: "<p>Welcome John&lt;script&gt;alert(&#39;xss&#39;)&lt;/script&gt;!</p>"
+```
+
+**Why:** Email clients render HTML. Unescaped user input could inject scripts. `html.escape()` converts `<` to `&lt;`, preventing injection.
 
 ## Code Quality
 

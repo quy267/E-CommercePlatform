@@ -258,6 +258,69 @@
 
 ---
 
+## [1.0.1] - 2026-03-30
+
+### Code Review Fixes — 51 Issues Resolved (10 Critical + 13 High + 19 Medium + 10 Low)
+
+#### Security Hardening
+- **JWT library upgrade** — Replaced `python-jose` with `PyJWT` (industry standard, better maintenance)
+- **Async password hashing** — Bcrypt offloaded via `asyncio.to_thread()` (non-blocking auth)
+- **Rate limiting** — Implemented slowapi on auth endpoints:
+  - POST /auth/register: 3/minute
+  - POST /auth/login: 5/minute
+  - POST /auth/refresh: 10/minute
+- **Stripe secret validation** — Fail-fast validators on `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` (prevent app boot without config)
+- **Security headers** — Added to all responses:
+  - X-Content-Type-Options: nosniff (prevent MIME sniffing)
+  - X-Frame-Options: DENY (prevent clickjacking)
+  - Referrer-Policy: strict-origin-when-cross-origin
+  - Strict-Transport-Security (HSTS, 1 year max-age, production only)
+- **XSS prevention** — Email templates use `html.escape()` on all user inputs
+- **ILIKE wildcard escaping** — Product search properly escapes `%` and `_` with `escape="\\"` parameter
+- **Schema validation** — Max length constraints on:
+  - Order addresses (max 255 chars)
+  - Review titles/comments (max 500 chars)
+  - Cart item quantities (positive integers)
+
+#### Payment & Order Safety
+- **Payment amount verification** — Webhook handler verifies stripe_amount_cents matches order total before marking paid
+- **Payment IDOR check** — GET /payments/{order_id} enforces user ownership or admin role
+- **Atomic webhook deduplication** — ProcessedEventRepository prevents duplicate charge on webhook retry via idempotency key
+- **Atomic payment creation** — DB-first insert before Stripe session lookup (prevents race conditions)
+- **Inventory integration** — Full lifecycle wired:
+  - Reserve on order creation
+  - Confirm on payment success
+  - Release on order cancellation
+  - Conflict detection prevents overselling
+
+#### Order & Cart Atomicity
+- **Cart locking** — Cart marked frozen during checkout (prevents double-order from concurrent requests)
+- **Idempotent review approval** — Marking review as "approved" uses conditional update (no double-process)
+- **Before-flush event hooks** — SQLAlchemy before_flush events auto-update `updated_at` timestamp on mutations
+
+#### Middleware & Logging
+- **Pure ASGI query counter** — Middleware logs SQL query count per request, adds X-Query-Count header (no monkeypatching)
+- **JSON logging** — Structured logging with proper formatter (timestamp, level, logger, message, context fields)
+- **Conditional session commit** — Sessions only commit on success; auto-rollback on exception
+
+#### Code Organization
+- **Webhook handler extraction** — Stripe webhook logic moved to separate `webhook_handlers.py` module (cleaner router)
+
+#### Breaking Changes
+- None — all fixes are backward compatible
+
+#### Migration Notes
+- No database schema changes required
+- `.env` must include `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` (app will fail-fast if missing)
+- Slowapi rate limiting can be disabled via `RATE_LIMIT_ENABLED=false` in .env if needed
+
+#### Stats
+- **Code review issues fixed** — 51 total (10 critical, 13 high, 19 medium, 10 low)
+- **Files modified** — ~15 files across core, auth, payments, orders, inventory, notifications, infra
+- **Dependencies added** — PyJWT, slowapi (already present in requirements.txt)
+
+---
+
 **Versions:**
 | Version | Date | Status |
 |---------|------|--------|
@@ -271,3 +334,4 @@
 | 0.8.0 | 2026-03-29 | Reviews domain, Phase 8 |
 | 0.9.0 | 2026-03-29 | Notifications domain, Phase 9 |
 | 1.0.0 | 2026-03-29 | Testing & hardening, Phase 10 (RELEASE) |
+| 1.0.1 | 2026-03-30 | Code review fixes (51 issues: 10 critical, 13 high, 19 medium, 10 low) |

@@ -79,13 +79,15 @@ Background Tasks:
 
 ## Shared Layers
 
-### core/ (~194 LOC)
+### core/ (~220 LOC)
 ```
 src/core/
-├── config.py       # Pydantic Settings: DB, Redis, Stripe, SMTP, JWT, CORS
-├── exceptions.py   # AppException hierarchy + global handlers
-├── logging.py      # JSON logger setup + get_logger()
-└── security.py     # hash_password(), verify_password(), create_access_token(), decode_token()
+├── config.py         # Pydantic Settings: DB, Redis, Stripe, SMTP, JWT, CORS
+│                     # (with fail-fast validators on STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET)
+├── exceptions.py     # AppException hierarchy + global handlers
+├── logging.py        # JSON logger setup + get_logger() with proper formatter
+├── security.py       # Async bcrypt, PyJWT token management
+└── rate_limit.py     # slowapi Limiter instance (configurable via RATE_LIMIT_ENABLED env)
 ```
 
 **Exception hierarchy:**
@@ -96,38 +98,43 @@ src/core/
 - `ConflictException` (409) — Duplicate email, unique constraint violation
 
 **Security functions:**
-- `hash_password(password: str) -> str` — Bcrypt with salt
-- `verify_password(plain: str, hashed: str) -> bool` — Bcrypt comparison
-- `create_access_token(user_id: int, role: str, exp_minutes: int) -> str` — JWT HS256
-- `decode_token(token: str) -> dict` — JWT validation + claim extraction
+- `hash_password(password: str) -> str` — Async bcrypt (offloaded to thread via `asyncio.to_thread()`)
+- `verify_password(plain: str, hashed: str) -> bool` — Async bcrypt verification
+- `create_access_token(data: dict, expires_delta: timedelta) -> str` — PyJWT HS256 (1h default)
+- `create_refresh_token(data: dict) -> str` — PyJWT HS256 (7d default)
+- `decode_token(token: str) -> dict` — PyJWT validation + claim extraction + PyJWTError handling
 
-### infra/ (~183 LOC)
+### infra/ (~220 LOC)
 ```
 src/infra/
 ├── database.py            # AsyncSession factory, Base ORM model, get_session()
+│                          # expire_on_commit=False, selectinload() on relationships
 ├── cache.py               # Redis client, connection pooling, get_redis()
-├── celery_app.py          # Celery config, task auto-discovery
+├── celery_app.py          # Celery config, task auto-discovery, JSON serializer
+├── model_events.py        # SQLAlchemy before_flush hooks for auto-updated_at timestamp
 ├── middleware/
-│   └── query_counter.py   # Request middleware: counts SQL queries, adds X-Query-Count header
+│   └── query_counter.py   # Pure ASGI middleware: counts SQL queries, logs count, adds X-Query-Count header
 └── migrations/            # Alembic: 7 async migrations (users, products, cart, orders, payments, inventory, reviews)
 ```
 
 **Database setup:**
 - SQLAlchemy 2.0 async with asyncpg driver
-- `expire_on_commit=False` → prevents implicit I/O
+- `expire_on_commit=False` → prevents implicit I/O after session close
+- All relationships use `selectinload()` → no lazy loading
 - Pool: 20 connections, max_overflow=0, pre_ping=True, recycle=3600s
 - Migrations auto-run on Docker startup
+- Before-flush event hooks auto-update `updated_at` on model mutations
 
 **Cache (Redis):**
 - Session token blacklist
 - Product data TTL (5 min cache, 1 hour max staleness)
-- Task queue backend
-- Rate limiting counters (future)
+- Task queue broker/backend for Celery
+- Rate limiting counters (slowapi backend)
 
 **Celery config:**
 - Broker: Redis (same URL as cache)
 - Backend: Redis
-- Serializer: JSON (no pickle)
+- Serializer: JSON (no pickle for security)
 - Acks late: true (acknowledge after task completion)
 - Max retries: 3 with exponential backoff
 
@@ -248,17 +255,17 @@ services:
 
 ## Authentication & Authorization
 
-**JWT Flow:**
+**JWT Flow (PyJWT + Async Bcrypt):**
 ```
 User submits email + password
         ↓
-POST /auth/register OR POST /auth/login
+POST /auth/register OR POST /auth/login (rate-limited: 3/min for register, 5/min for login)
         ↓
-Service hashes password (bcrypt), stores in DB
+Service hashes password (bcrypt via asyncio.to_thread() — non-blocking), stores in DB
         ↓
-Service generates tokens:
-  - access_token (HS256, 1 hour expiry)
-  - refresh_token (HS256, 7 day expiry)
+Service generates tokens (PyJWT library):
+  - access_token (HS256, 1 hour expiry, type: "access")
+  - refresh_token (HS256, 7 day expiry, type: "refresh")
         ↓
 Client stores tokens (localStorage, secure storage)
         ↓
@@ -271,25 +278,42 @@ Protected route:
         ↓
 get_current_user dependency:
   1. Extract token from header
-  2. Verify signature (HS256)
-  3. Check expiry
-  4. Decode claims (user_id, role)
+  2. Verify signature (PyJWT HS256, raises PyJWTError on failure)
+  3. Check expiry (exp claim validated by PyJWT)
+  4. Decode claims (user_id, role, type)
   5. Query User from DB
   6. Return User object to route
         ↓
 Route uses current_user to check permissions
 ```
 
+**Rate Limiting (slowapi):**
+- POST /auth/register: 3 requests per minute per IP
+- POST /auth/login: 5 requests per minute per IP
+- POST /auth/refresh: 10 requests per minute per IP
+- Disabled in tests via `RATE_LIMIT_ENABLED=false`
+
+**Security Headers (on all HTTP responses):**
+```
+X-Content-Type-Options: nosniff          # Prevent MIME sniffing attacks
+X-Frame-Options: DENY                     # Prevent clickjacking
+Referrer-Policy: strict-origin-when-cross-origin  # Control referrer leak
+Strict-Transport-Security: max-age=31536000; includeSubDomains  # HSTS (production only)
+```
+
 **Roles:** admin, vendor, customer (enforced in route dependencies)
 
-## Payment Flow (Stripe Checkout + Webhooks)
+## Payment Flow (Stripe Checkout + Webhooks with Atomic Safety)
 
 ```
 User clicks "Checkout"
         ↓
 POST /payments/checkout {order_id: 123}
+  - Current user ID injected (no IDOR)
+  - Verify order ownership or admin role
         ↓
 Service queries order from DB
+Service reserves inventory: Inventory.available_stock -= qty, reserved_stock += qty
         ↓
 Service creates Stripe Checkout session:
   stripe.checkout.Session.create(
@@ -297,12 +321,13 @@ Service creates Stripe Checkout session:
     line_items=[...],
     success_url='https://example.com/success',
     cancel_url='https://example.com/cancel',
+    metadata={'order_id': 123}  # for webhook reconciliation
   )
         ↓
 Stripe returns session_id
         ↓
-Service saves Payment record:
-  Payment(order_id=123, stripe_session_id='...')
+Service saves Payment record (DB-first, atomic):
+  Payment(order_id=123, stripe_session_id='...', status='pending', amount=XXX)
         ↓
 Response: {checkout_url: 'https://checkout.stripe.com/...'}
         ↓
@@ -312,34 +337,62 @@ User enters card → Stripe processes payment
         ↓
 Stripe sends webhook:
   POST /payments/webhook
-  {event_type: 'checkout.session.completed', ...}
+  {event_type: 'checkout.session.completed', amount_total: 12345, ...}
         ↓
-Webhook handler:
-  1. Verify signature (HMAC-SHA256)
-  2. Check idempotency key (prevent duplicates)
-  3. Update Payment.status = 'completed'
-  4. Trigger Celery task: send_payment_received_email
-  5. Update Order.status = 'confirmed'
+Webhook handler (pure function, extracted to webhook_handlers.py):
+  1. Verify signature (HMAC-SHA256 with Stripe secret)
+  2. Parse event JSON
+  3. Look up existing Payment by stripe_session_id
+  4. Check idempotency key (ProcessedEventRepository prevents duplicates)
+  5. Verify amount_total matches expected (stripe_amount_cents == order.total_cents)
+  6. Create/update Payment record atomically
+  7. Confirm inventory reservation: reserved_stock -= qty, (available_stock already decreased)
+  8. Update Order.status = 'confirmed'
+  9. Trigger Celery task: send_payment_received_email
+  10. Mark event as processed (prevent double-charge on retry)
+        ↓
+GET /payments/{order_id}
+  - Current user ownership check (is_admin or current_user.id == order.user_id)
+  - Return payment status
         ↓
 Async task sends email (non-blocking)
 ```
 
-## Search Implementation (PostgreSQL FTS)
+**Payment Safety Guarantees:**
+- Stripe secret validation at app startup (fail-fast)
+- Order ownership enforcement (no IDOR)
+- Amount verification before marking payment complete
+- Idempotent webhook processing (no double-charge on network retry)
+- Atomic inventory confirmation (no overselling race condition)
+- Cart locking during checkout (prevents concurrent double-order)
 
-**Setup:**
-- Product model has `search_vector` column (tsvector type)
-- Trigger updates search_vector when title/description change
-- GIN index on search_vector (fast query)
+## Search Implementation (PostgreSQL ILIKE + Wildcard Escaping)
 
-**Query:**
-```sql
-SELECT * FROM products
-WHERE search_vector @@ plainto_tsquery('laptop')
-ORDER BY ts_rank(search_vector, plainto_tsquery('laptop')) DESC
-LIMIT 20;
+**Current approach:**
+- Product.name and Product.description searched with ILIKE (case-insensitive)
+- ILIKE wildcards (`%`, `_`) properly escaped to match literals
+- No SQL injection risk: parameterized queries via SQLAlchemy ORM
+
+**Query safety:**
+```python
+# Escape SQL LIKE metacharacters to match literal text
+escaped = q.replace("%", r"\%").replace("_", r"\_")
+term = f"%{escaped}%"
+filters.append(
+    or_(
+        Product.name.ilike(term, escape="\\"),      # Backslash as escape char
+        Product.description.ilike(term, escape="\\"),
+    )
+)
 ```
 
-**No Elasticsearch in Phase 1** (PostgreSQL FTS sufficient for 1000+ products)
+**Example:**
+- User searches for "50%_off" → properly matches "50%_off" literal, not wildcard pattern
+- Search terms with special chars are safe from injection
+
+**Future optimization:**
+- PostgreSQL FTS (tsvector + plainto_tsquery) for Phase 2 (better ranking, prefix matching)
+- No Elasticsearch needed for <10k products (PostgreSQL sufficient)
 
 ## Inventory & Stock Management
 
