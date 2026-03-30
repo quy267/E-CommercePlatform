@@ -1,5 +1,6 @@
 """Application configuration via environment variables."""
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
 
 
@@ -20,10 +21,17 @@ class Settings(BaseSettings):
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
 
     # Stripe — no defaults; must be configured via environment
-    STRIPE_SECRET_KEY: str = ""
-    STRIPE_WEBHOOK_SECRET: str = ""
+    STRIPE_SECRET_KEY: str
+    STRIPE_WEBHOOK_SECRET: str
     STRIPE_SUCCESS_URL: str = "http://localhost:3000/checkout/success"
     STRIPE_CANCEL_URL: str = "http://localhost:3000/checkout/cancel"
+
+    @field_validator("STRIPE_SECRET_KEY", "STRIPE_WEBHOOK_SECRET")
+    @classmethod
+    def stripe_secrets_not_empty(cls, v: str, info) -> str:
+        if not v.strip():
+            raise ValueError(f"{info.field_name} must not be empty — configure in .env")
+        return v
 
     # SMTP
     SMTP_HOST: str = "smtp.gmail.com"
