@@ -98,8 +98,8 @@ class OrderRepository:
         return await self.get_by_id(order.id)  # type: ignore[return-value]
 
     async def update_status(self, order: Order, new_status: OrderStatus) -> Order:
-        """Set order status and flush."""
+        """Set order status and flush. Reloads with items eagerly."""
         order.status = new_status
         await self.session.flush()
-        await self.session.refresh(order)
-        return order
+        # Re-fetch with selectinload to avoid MissingGreenlet on relationship access
+        return await self.get_by_id(order.id)  # type: ignore[return-value]
