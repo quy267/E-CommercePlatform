@@ -10,7 +10,7 @@ class ReviewCreate(BaseModel):
 
     rating: int = Field(ge=1, le=5)
     title: str = Field(default="", max_length=255)
-    content: str = Field(default="")
+    content: str = Field(default="", max_length=5000)
 
 
 class ReviewUpdate(BaseModel):
@@ -18,7 +18,7 @@ class ReviewUpdate(BaseModel):
 
     rating: int | None = Field(default=None, ge=1, le=5)
     title: str | None = Field(default=None, max_length=255)
-    content: str | None = None
+    content: str | None = Field(default=None, max_length=5000)
 
 
 class ReviewResponse(BaseModel):

@@ -127,14 +127,13 @@ class ProductRepository:
         if max_price is not None:
             filters.append(Product.price <= max_price)
         if q:
-            # ILIKE search works on both SQLite (tests) and PostgreSQL
-            # On PostgreSQL, tsvector/GIN index is the primary FTS path but
-            # ILIKE is a safe cross-dialect fallback kept here for test compat.
-            term = f"%{q}%"
+            # Escape SQL LIKE wildcards to match literal %, _
+            escaped = q.replace("%", r"\%").replace("_", r"\_")
+            term = f"%{escaped}%"
             filters.append(
                 or_(
-                    Product.name.ilike(term),
-                    Product.description.ilike(term),
+                    Product.name.ilike(term, escape="\\"),
+                    Product.description.ilike(term, escape="\\"),
                 )
             )
         return filters

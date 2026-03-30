@@ -9,13 +9,13 @@ class AddToCartRequest(BaseModel):
     """Request body for adding a product to the cart."""
 
     product_id: int
-    quantity: int = Field(gt=0, description="Must be greater than 0")
+    quantity: int = Field(gt=0, le=999, description="Must be 1-999")
 
 
 class UpdateCartItemRequest(BaseModel):
     """Request body for updating cart item quantity."""
 
-    quantity: int = Field(gt=0, description="Must be greater than 0")
+    quantity: int = Field(gt=0, le=999, description="Must be 1-999")
 
 
 class CartItemResponse(BaseModel):

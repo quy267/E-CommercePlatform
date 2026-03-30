@@ -11,11 +11,11 @@ from src.orders.models import OrderStatus
 class ShippingAddress(BaseModel):
     """Required shipping address fields."""
 
-    street: str = Field(min_length=1)
-    city: str = Field(min_length=1)
-    state: str = Field(default="")
-    zip_code: str = Field(default="")
-    country: str = Field(min_length=1)
+    street: str = Field(min_length=1, max_length=500)
+    city: str = Field(min_length=1, max_length=255)
+    state: str = Field(default="", max_length=255)
+    zip_code: str = Field(default="", max_length=20)
+    country: str = Field(min_length=1, max_length=100)
 
 
 class CreateOrderRequest(BaseModel):

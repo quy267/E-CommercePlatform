@@ -59,13 +59,12 @@ class CategoryService:
         """Generate a unique slug; append numeric suffix on collision."""
         base = _slugify(name)
         slug = base
-        counter = 1
-        while True:
+        for counter in range(1, 101):
             existing = await self.repo.get_by_slug(slug)
             if existing is None or (exclude_id is not None and existing.id == exclude_id):
                 return slug
             slug = f"{base}-{counter}"
-            counter += 1
+        raise BadRequestException(detail="Unable to generate unique slug — too many collisions")
 
 
 class ProductService:
@@ -154,10 +153,9 @@ class ProductService:
         if not base:
             raise BadRequestException(detail="Product name produces an empty slug")
         slug = base
-        counter = 1
-        while True:
+        for counter in range(1, 101):
             existing = await self.repo.get_by_slug(slug)
             if existing is None or (exclude_id is not None and existing.id == exclude_id):
                 return slug
             slug = f"{base}-{counter}"
-            counter += 1
+        raise BadRequestException(detail="Unable to generate unique slug — too many collisions")
