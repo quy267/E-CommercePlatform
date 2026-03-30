@@ -216,14 +216,26 @@ async def test_approve_review_toggles_to_true(service, mock_repo):
     mock_repo.update.assert_called_once_with(review, is_approved=True)
 
 
-async def test_approve_review_toggles_to_false(service, mock_repo):
-    """approve_review toggles is_approved from True to False (unapprove)."""
+async def test_approve_review_idempotent_when_already_approved(service, mock_repo):
+    """approve_review on an already-approved review is a no-op (idempotent)."""
+    review = _make_review(is_approved=True)
+    mock_repo.get_by_id.return_value = review
+
+    result = await service.approve_review(review_id=1)
+
+    # No update needed — already approved
+    assert result.is_approved is True
+    mock_repo.update.assert_not_called()
+
+
+async def test_reject_review_sets_unapproved(service, mock_repo):
+    """reject_review sets is_approved=False."""
     review = _make_review(is_approved=True)
     unapproved = _make_review(is_approved=False)
     mock_repo.get_by_id.return_value = review
     mock_repo.update.return_value = unapproved
 
-    result = await service.approve_review(review_id=1)
+    result = await service.reject_review(review_id=1)
 
     assert result.is_approved is False
     mock_repo.update.assert_called_once_with(review, is_approved=False)

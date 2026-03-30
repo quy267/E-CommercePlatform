@@ -63,6 +63,11 @@ class InventoryService:
         inv = await self.repo.get_for_update(product_id)
         if inv is None:
             raise NotFoundException(detail=f"No inventory record for product {product_id}")
+        if inv.reserved < qty or inv.quantity < qty:
+            raise BadRequestException(
+                detail=f"Cannot confirm {qty} units for product {product_id}: "
+                f"reserved={inv.reserved}, quantity={inv.quantity}"
+            )
         inv.quantity -= qty
         inv.reserved -= qty
         await self.repo.session.flush()

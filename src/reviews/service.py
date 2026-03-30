@@ -71,9 +71,17 @@ class ReviewService:
         await self.repo.delete(review)
 
     async def approve_review(self, review_id: int) -> Review:
-        """Toggle is_approved on a review (admin only)."""
+        """Set is_approved=True (admin only). Idempotent."""
         review = await self._get_or_404(review_id)
-        review = await self.repo.update(review, is_approved=not review.is_approved)
+        if not review.is_approved:
+            review = await self.repo.update(review, is_approved=True)
+        return review
+
+    async def reject_review(self, review_id: int) -> Review:
+        """Set is_approved=False (admin only). Idempotent."""
+        review = await self._get_or_404(review_id)
+        if review.is_approved:
+            review = await self.repo.update(review, is_approved=False)
         return review
 
     async def get_rating(self, product_id: int) -> tuple[float | None, int]:

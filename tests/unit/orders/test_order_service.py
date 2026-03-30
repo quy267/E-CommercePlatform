@@ -23,6 +23,7 @@ def _make_product(product_id: int = 1, name: str = "Widget", price: Decimal = De
     p.id = product_id
     p.name = name
     p.price = price
+    p.is_active = True
     return p
 
 
@@ -109,7 +110,7 @@ async def test_create_order_success(service, mock_order_repo, mock_cart_service)
         _make_cart_item(item_id=1, product_id=1, quantity=2, price=Decimal("15.00")),
         _make_cart_item(item_id=2, product_id=2, quantity=1, price=Decimal("30.00")),
     ]
-    mock_cart_service.get_cart_items_for_order.return_value = cart_items
+    mock_cart_service.get_cart_items_for_order_locked.return_value = cart_items
 
     order_items = [
         _make_order_item(item_id=1, product_id=1, quantity=2, unit_price=Decimal("15.00")),
@@ -134,7 +135,7 @@ async def test_create_order_success(service, mock_order_repo, mock_cart_service)
 
 async def test_create_order_empty_cart(service, mock_cart_service):
     """Creating order from empty cart raises BadRequestException."""
-    mock_cart_service.get_cart_items_for_order.return_value = []
+    mock_cart_service.get_cart_items_for_order_locked.return_value = []
 
     with pytest.raises(BadRequestException, match="empty cart"):
         await service.create_order(
@@ -147,7 +148,7 @@ async def test_create_order_price_snapshot(service, mock_order_repo, mock_cart_s
     """unit_price in order items must equal product price at order time."""
     price_at_order_time = Decimal("99.99")
     cart_items = [_make_cart_item(quantity=1, price=price_at_order_time)]
-    mock_cart_service.get_cart_items_for_order.return_value = cart_items
+    mock_cart_service.get_cart_items_for_order_locked.return_value = cart_items
 
     order_item = _make_order_item(unit_price=price_at_order_time, quantity=1)
     order = _make_order(total=price_at_order_time, items=[order_item])
@@ -234,15 +235,24 @@ async def test_list_orders_admin_sees_all(service, mock_order_repo):
 
 
 async def test_update_status_valid_transition(service, mock_order_repo):
-    """pending → paid is a valid transition."""
-    order = _make_order(status=OrderStatus.PENDING)
-    updated_order = _make_order(status=OrderStatus.PAID)
+    """paid → shipped is a valid transition via admin update."""
+    order = _make_order(status=OrderStatus.PAID)
+    updated_order = _make_order(status=OrderStatus.SHIPPED)
     mock_order_repo.get_by_id.return_value = order
     mock_order_repo.update_status.return_value = updated_order
 
-    result = await service.update_status(order_id=1, new_status=OrderStatus.PAID)
-    assert result.status == OrderStatus.PAID
-    mock_order_repo.update_status.assert_called_once_with(order, OrderStatus.PAID)
+    result = await service.update_status(order_id=1, new_status=OrderStatus.SHIPPED)
+    assert result.status == OrderStatus.SHIPPED
+    mock_order_repo.update_status.assert_called_once_with(order, OrderStatus.SHIPPED)
+
+
+async def test_update_status_paid_blocked(service, mock_order_repo):
+    """Admin cannot set status to PAID directly (must come from webhook)."""
+    with pytest.raises(BadRequestException, match="payment webhook"):
+        await service.update_status(order_id=1, new_status=OrderStatus.PAID)
+
+    # update_status should not even query the DB when PAID is requested
+    mock_order_repo.get_by_id.assert_not_called()
 
 
 async def test_update_status_invalid_transition(service, mock_order_repo):
@@ -264,9 +274,11 @@ async def test_update_status_delivered_is_terminal(service, mock_order_repo):
 
 
 async def test_update_status_full_chain(service, mock_order_repo):
-    """pending→paid→shipped→delivered all valid."""
+    """paid→shipped→delivered all valid via admin update_status.
+
+    PAID comes from webhook, not admin update_status, so the chain starts from PAID.
+    """
     transitions = [
-        (OrderStatus.PENDING, OrderStatus.PAID),
         (OrderStatus.PAID, OrderStatus.SHIPPED),
         (OrderStatus.SHIPPED, OrderStatus.DELIVERED),
     ]
