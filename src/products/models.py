@@ -78,7 +78,7 @@ class Product(Base):
     # not in the model, so SQLite (used for tests) can create the table without error.
     ts_vector: Mapped[Any] = mapped_column(TSVectorType, nullable=True)
     created_at: Mapped[datetime] = mapped_column(server_default=func.now())
-    updated_at: Mapped[datetime] = mapped_column(server_default=func.now(), onupdate=func.now())
+    updated_at: Mapped[datetime] = mapped_column(server_default=func.now())
 
     __table_args__ = (
         # GIN index on tsvector — postgresql_using means this index is a no-op on SQLite

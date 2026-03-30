@@ -1,6 +1,7 @@
 """Integration tests for order endpoints."""
 
 from decimal import Decimal
+from unittest.mock import MagicMock, patch
 
 import pytest
 from httpx import AsyncClient
@@ -262,8 +263,8 @@ async def test_get_order_not_found(client: AsyncClient):
 # ---------------------------------------------------------------------------
 
 
-async def test_admin_update_status_pending_to_paid(client: AsyncClient, db_session):
-    """Admin can move order from pending to paid."""
+async def test_admin_update_status_pending_to_paid_blocked(client: AsyncClient, db_session):
+    """Admin cannot directly move order from pending to paid (must come from webhook)."""
     admin_token = await _get_admin_token(client, db_session)
     product = await _setup_product(client, admin_token, price="10.00", name="Prod5")
 
@@ -276,12 +277,12 @@ async def test_admin_update_status_pending_to_paid(client: AsyncClient, db_sessi
         json={"status": "paid"},
         headers={"Authorization": f"Bearer {admin_token}"},
     )
-    assert resp.status_code == 200
-    assert resp.json()["status"] == "paid"
+    assert resp.status_code == 400
+    assert "payment webhook" in resp.json()["detail"].lower()
 
 
 async def test_admin_full_status_chain(client: AsyncClient, db_session):
-    """Admin can walk order through pending→paid→shipped→delivered."""
+    """Full status chain: webhook marks paid, admin then ships and delivers."""
     admin_token = await _get_admin_token(client, db_session)
     product = await _setup_product(client, admin_token, price="10.00", name="Prod6")
 
@@ -291,7 +292,39 @@ async def test_admin_full_status_chain(client: AsyncClient, db_session):
     order_id = order["id"]
     headers = {"Authorization": f"Bearer {admin_token}"}
 
-    for target_status in ["paid", "shipped", "delivered"]:
+    # Mark order PAID via payment flow (webhook)
+    session_id = "cs_test_chain_001"
+    mock_session = MagicMock()
+    mock_session.id = session_id
+    mock_session.url = "https://checkout.stripe.com/pay/cs_test_chain_001"
+    with patch("src.payments.service.stripe.checkout.Session.create", return_value=mock_session):
+        await client.post(
+            "/payments/checkout",
+            json={"order_id": order_id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
+
+    fake_event = {
+        "id": "evt_chain_001",
+        "type": "checkout.session.completed",
+        "data": {"object": {"id": session_id, "payment_intent": "pi_chain_001"}},
+    }
+    with patch(
+        "src.payments.webhook_handler.stripe.Webhook.construct_event",
+        return_value=fake_event,
+    ):
+        await client.post(
+            "/payments/webhook",
+            content=b'{"test": "payload"}',
+            headers={"stripe-signature": "t=123,v1=abc"},
+        )
+
+    # Verify order is paid
+    resp = await client.get(f"/orders/{order_id}", headers=headers)
+    assert resp.json()["status"] == "paid"
+
+    # Admin transitions: paid → shipped → delivered
+    for target_status in ["shipped", "delivered"]:
         resp = await client.put(
             f"/orders/{order_id}/status",
             json={"status": target_status},
@@ -302,7 +335,7 @@ async def test_admin_full_status_chain(client: AsyncClient, db_session):
 
 
 async def test_admin_invalid_status_transition(client: AsyncClient, db_session):
-    """paid → cancelled is rejected with 400."""
+    """pending → shipped is rejected with 400 (must go through paid first)."""
     admin_token = await _get_admin_token(client, db_session)
     product = await _setup_product(client, admin_token, price="10.00", name="Prod7")
 
@@ -312,17 +345,10 @@ async def test_admin_invalid_status_transition(client: AsyncClient, db_session):
     order_id = order["id"]
     headers = {"Authorization": f"Bearer {admin_token}"}
 
-    # Move to paid first
-    await client.put(
-        f"/orders/{order_id}/status",
-        json={"status": "paid"},
-        headers=headers,
-    )
-
-    # Try to cancel from paid — should fail
+    # Try to skip from pending → shipped (invalid — must go pending→paid first)
     resp = await client.put(
         f"/orders/{order_id}/status",
-        json={"status": "cancelled"},
+        json={"status": "shipped"},
         headers=headers,
     )
     assert resp.status_code == 400
@@ -368,23 +394,49 @@ async def test_customer_cancel_pending_order(client: AsyncClient, db_session):
 
 
 async def test_customer_cannot_cancel_paid_order(client: AsyncClient, db_session):
-    """Customer cannot cancel after payment."""
+    """Customer cannot cancel after payment (order is PAID via webhook)."""
     admin_token = await _get_admin_token(client, db_session)
     product = await _setup_product(client, admin_token, price="10.00", name="Prod10")
 
     token = await _register(client, "ncancel@example.com")
     await _add_to_cart(client, token, product["id"], qty=1)
     order = await _create_order(client, token)
+    order_id = order["id"]
 
-    # Admin marks paid
-    await client.put(
-        f"/orders/{order['id']}/status",
-        json={"status": "paid"},
-        headers={"Authorization": f"Bearer {admin_token}"},
-    )
+    # Mark order as PAID via payment webhook flow
+    session_id = "cs_test_ncancel_001"
+    mock_session = MagicMock()
+    mock_session.id = session_id
+    mock_session.url = "https://checkout.stripe.com/pay/cs_test_ncancel_001"
+    with patch("src.payments.service.stripe.checkout.Session.create", return_value=mock_session):
+        await client.post(
+            "/payments/checkout",
+            json={"order_id": order_id},
+            headers={"Authorization": f"Bearer {token}"},
+        )
 
+    fake_event = {
+        "id": "evt_ncancel_001",
+        "type": "checkout.session.completed",
+        "data": {"object": {"id": session_id, "payment_intent": "pi_ncancel_001"}},
+    }
+    with patch(
+        "src.payments.webhook_handler.stripe.Webhook.construct_event",
+        return_value=fake_event,
+    ):
+        await client.post(
+            "/payments/webhook",
+            content=b'{"test": "payload"}',
+            headers={"stripe-signature": "t=123,v1=abc"},
+        )
+
+    # Verify order is paid
+    paid_resp = await client.get(f"/orders/{order_id}", headers={"Authorization": f"Bearer {token}"})
+    assert paid_resp.json()["status"] == "paid"
+
+    # Customer cannot cancel a paid order
     resp = await client.post(
-        f"/orders/{order['id']}/cancel",
+        f"/orders/{order_id}/cancel",
         headers={"Authorization": f"Bearer {token}"},
     )
     assert resp.status_code == 400

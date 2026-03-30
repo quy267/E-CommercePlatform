@@ -1,59 +1,44 @@
-"""Query counter middleware — detects N+1 query patterns per request."""
+"""Query counter middleware — pure ASGI, contextvars-based, no header leak."""
 
+import contextvars
 import logging
 
-from starlette.middleware.base import BaseHTTPMiddleware
-from starlette.requests import Request
-from starlette.responses import Response
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 logger = logging.getLogger("query_counter")
 
-# Warn when a single request executes more than this many SQL statements
 QUERY_THRESHOLD = 20
+_query_count: contextvars.ContextVar[int] = contextvars.ContextVar("qc", default=0)
 
 
-class QueryCounterMiddleware(BaseHTTPMiddleware):
-    """Count SQL queries per request and warn on suspected N+1 patterns.
+def increment_query_count(*args, **kwargs) -> None:
+    """SQLAlchemy event listener to count queries per request."""
+    _query_count.set(_query_count.get(0) + 1)
 
-    Attaches X-Query-Count response header for observability.
-    Never blocks the request — logging only.
+
+class QueryCounterMiddleware:
+    """Count SQL queries per request and log N+1 suspects.
+
+    Uses contextvars for isolation — no cross-request leaking.
+    No response header exposed (M14).
     """
 
-    async def dispatch(self, request: Request, call_next) -> Response:
-        query_count: dict[str, int] = {"count": 0}
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
 
-        # SQLAlchemy async engine exposes sync events on its sync_engine proxy
-        try:
-            from src.infra.database import engine as db_engine
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
 
-            sync_engine = db_engine.sync_engine
+        _query_count.set(0)
+        await self.app(scope, receive, send)
+        count = _query_count.get(0)
 
-            def _before_cursor_execute(
-                conn, cursor, statement, parameters, context, executemany
-            ) -> None:
-                query_count["count"] += 1
-
-            from sqlalchemy import event as sa_event
-
-            sa_event.listen(sync_engine, "before_cursor_execute", _before_cursor_execute)
-            try:
-                response = await call_next(request)
-            finally:
-                sa_event.remove(sync_engine, "before_cursor_execute", _before_cursor_execute)
-
-        except Exception:
-            # If engine is unavailable (e.g. during early startup), pass through
-            response = await call_next(request)
-
-        count = query_count["count"]
         if count > QUERY_THRESHOLD:
             logger.warning(
-                "N+1 SUSPECT: %s %s executed %d queries (threshold=%d)",
-                request.method,
-                request.url.path,
+                "N+1 SUSPECT: %s executed %d queries (threshold=%d)",
+                scope.get("path", "?"),
                 count,
                 QUERY_THRESHOLD,
             )
-
-        response.headers["X-Query-Count"] = str(count)
-        return response

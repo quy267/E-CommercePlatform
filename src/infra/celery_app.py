@@ -6,10 +6,12 @@ from celery import Celery
 
 from src.core.config import settings
 
+# Use separate Redis DBs for broker (db 0) and results backend (db 1)
+_backend_url = settings.REDIS_URL.rsplit("/", 1)[0] + "/1"
 celery_app = Celery(
     "ecommerce",
     broker=settings.REDIS_URL,
-    backend=settings.REDIS_URL,
+    backend=_backend_url,
 )
 
 celery_app.conf.update(

@@ -33,8 +33,11 @@ async def get_redis() -> AsyncGenerator[aioredis.Redis, None]:
 
 
 async def close_redis() -> None:
-    """Close Redis connection on app shutdown."""
+    """Close Redis connection on app shutdown (best-effort)."""
     global _redis_client
     if _redis_client is not None:
-        await _redis_client.close()
+        try:
+            await _redis_client.close()
+        except Exception:
+            pass  # Best-effort cleanup on shutdown
         _redis_client = None

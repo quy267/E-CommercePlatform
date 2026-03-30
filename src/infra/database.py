@@ -16,7 +16,7 @@ engine = create_async_engine(
     settings.DATABASE_URL,
     echo=settings.DEBUG,
     pool_size=20,
-    max_overflow=0,
+    max_overflow=10,
     pool_pre_ping=True,
     pool_recycle=3600,
 )
@@ -36,11 +36,16 @@ class Base(DeclarativeBase):
 
 
 async def get_session() -> AsyncGenerator[AsyncSession, None]:
-    """FastAPI dependency that yields an async database session with auto-commit."""
+    """FastAPI dependency that yields an async database session.
+
+    Only commits if the session has pending changes (dirty/new/deleted objects),
+    avoiding unnecessary COMMIT on read-only requests.
+    """
     async with async_session_maker() as session:
         try:
             yield session
-            await session.commit()
+            if session.dirty or session.new or session.deleted:
+                await session.commit()
         except Exception:
             await session.rollback()
             raise
