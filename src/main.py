@@ -5,9 +5,12 @@ from collections.abc import AsyncIterator
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from slowapi import _rate_limit_exceeded_handler
+from slowapi.errors import RateLimitExceeded
 
 from src.core.config import settings
 from src.core.exceptions import register_exception_handlers
+from src.core.rate_limit import limiter
 from src.core.logging import get_logger, setup_logging
 from src.infra.cache import close_redis
 from src.infra.database import close_connection
@@ -44,6 +47,10 @@ app.add_middleware(
 
 # Query counter middleware — logs N+1 suspects, attaches X-Query-Count header
 app.add_middleware(QueryCounterMiddleware)
+
+# Rate limiter
+app.state.limiter = limiter
+app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
 
 # Register global exception handlers
 register_exception_handlers(app)
