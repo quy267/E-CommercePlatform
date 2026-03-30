@@ -32,7 +32,7 @@ class AuthService:
         existing = await self.repo.get_by_email(data.email)
         if existing:
             raise ConflictException(detail="Email already registered")
-        hashed = hash_password(data.password)
+        hashed = await hash_password(data.password)
         user = await self.repo.create(
             email=data.email, password_hash=hashed, full_name=data.full_name
         )
@@ -41,7 +41,7 @@ class AuthService:
     async def login(self, email: str, password: str) -> TokenResponse:
         """Authenticate user and return tokens."""
         user = await self.repo.get_by_email(email)
-        if not user or not verify_password(password, user.password_hash):
+        if not user or not await verify_password(password, user.password_hash):
             raise UnauthorizedException(detail="Invalid email or password")
         if not user.is_active:
             raise UnauthorizedException(detail="Account is deactivated")
@@ -64,7 +64,7 @@ class AuthService:
         if data.full_name is not None:
             updates["full_name"] = data.full_name
         if data.password is not None:
-            updates["password_hash"] = hash_password(data.password)
+            updates["password_hash"] = await hash_password(data.password)
         if updates:
             user = await self.repo.update(user, **updates)
         return user

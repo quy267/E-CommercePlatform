@@ -1,10 +1,12 @@
 """JWT token management and password hashing utilities."""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import bcrypt
 from fastapi.security import OAuth2PasswordBearer
-from jose import JWTError, jwt
+import jwt
+from jwt.exceptions import PyJWTError
 
 from src.core.config import settings
 from src.core.exceptions import UnauthorizedException
@@ -13,14 +15,22 @@ from src.core.exceptions import UnauthorizedException
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/auth/login")
 
 
-def hash_password(plain: str) -> str:
-    """Hash a plain-text password with bcrypt."""
+def _hash_password_sync(plain: str) -> str:
     return bcrypt.hashpw(plain.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 
-def verify_password(plain: str, hashed: str) -> bool:
-    """Verify a plain-text password against a bcrypt hash."""
+def _verify_password_sync(plain: str, hashed: str) -> bool:
     return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
+
+
+async def hash_password(plain: str) -> str:
+    """Hash a plain-text password with bcrypt (offloaded to thread)."""
+    return await asyncio.to_thread(_hash_password_sync, plain)
+
+
+async def verify_password(plain: str, hashed: str) -> bool:
+    """Verify a plain-text password against a bcrypt hash (offloaded to thread)."""
+    return await asyncio.to_thread(_verify_password_sync, plain, hashed)
 
 
 def create_access_token(data: dict, expires_delta: timedelta | None = None) -> str:
@@ -46,5 +56,5 @@ def decode_token(token: str) -> dict:
     try:
         payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
         return payload
-    except JWTError:
+    except PyJWTError:
         raise UnauthorizedException(detail="Invalid or expired token")

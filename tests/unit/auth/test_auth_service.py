@@ -2,13 +2,18 @@
 
 from unittest.mock import AsyncMock, MagicMock
 
+import bcrypt
 import pytest
 
 from src.auth.models import User, UserRole
 from src.auth.schemas import UserCreate, UserUpdate
 from src.auth.service import AuthService
 from src.core.exceptions import ConflictException, UnauthorizedException
-from src.core.security import hash_password, verify_password
+
+
+def _hash_sync(plain: str) -> str:
+    """Sync bcrypt hash for test fixture data."""
+    return bcrypt.hashpw(plain.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
 
 
 def _make_user(**overrides) -> User:
@@ -16,7 +21,7 @@ def _make_user(**overrides) -> User:
     defaults = {
         "id": 1,
         "email": "test@example.com",
-        "password_hash": hash_password("password123"),
+        "password_hash": _hash_sync("password123"),
         "full_name": "Test User",
         "role": UserRole.CUSTOMER,
         "is_active": True,
@@ -138,4 +143,4 @@ async def test_update_me_changes_password(service, mock_repo):
 
     call_kwargs = mock_repo.update.call_args[1]
     assert "password_hash" in call_kwargs
-    assert verify_password("newpassword123", call_kwargs["password_hash"])
+    assert bcrypt.checkpw(b"newpassword123", call_kwargs["password_hash"].encode("utf-8"))
