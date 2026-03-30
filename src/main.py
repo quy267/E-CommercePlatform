@@ -8,6 +8,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from slowapi import _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 
+from starlette.requests import Request
+from starlette.responses import Response
+
 from src.core.config import settings
 from src.core.exceptions import register_exception_handlers
 from src.core.rate_limit import limiter
@@ -15,14 +18,15 @@ from src.core.logging import get_logger, setup_logging
 from src.infra.cache import close_redis
 from src.infra.database import close_connection
 from src.infra.middleware.query_counter import QueryCounterMiddleware
+import src.infra.model_events  # noqa: F401 — register event hooks
 
+setup_logging()
 logger = get_logger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     """Application lifespan: startup and shutdown events."""
-    setup_logging()
     logger.info("Application starting up")
     yield
     logger.info("Application shutting down")
@@ -41,11 +45,22 @@ app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
     allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Authorization", "Content-Type"],
 )
 
-# Query counter middleware — logs N+1 suspects, attaches X-Query-Count header
+# Security headers
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next) -> Response:
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
+    if not settings.DEBUG:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
+
+# Query counter middleware — logs N+1 suspects
 app.add_middleware(QueryCounterMiddleware)
 
 # Rate limiter

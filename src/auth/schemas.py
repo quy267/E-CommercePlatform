@@ -19,7 +19,7 @@ class UserLogin(BaseModel):
     """Schema for user login."""
 
     email: EmailStr
-    password: str
+    password: str = Field(max_length=128)
 
 
 class UserUpdate(BaseModel):

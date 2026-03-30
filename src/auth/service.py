@@ -21,7 +21,7 @@ class AuthService:
 
     def _generate_tokens(self, user: User) -> TokenResponse:
         """Generate access + refresh token pair for a user."""
-        token_data = {"sub": str(user.id), "role": user.role.value}
+        token_data = {"sub": str(user.id)}
         return TokenResponse(
             access_token=create_access_token(token_data),
             refresh_token=create_refresh_token(token_data),

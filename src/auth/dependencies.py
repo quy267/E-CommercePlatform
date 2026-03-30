@@ -29,6 +29,8 @@ async def get_current_user(
     user = await repo.get_by_id(int(user_id))
     if user is None:
         raise UnauthorizedException(detail="User not found")
+    if not user.is_active:
+        raise UnauthorizedException(detail="Account is deactivated")
     return user
 
 
