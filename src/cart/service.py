@@ -87,8 +87,15 @@ class CartService:
         return self._build_cart_response(cart)  # type: ignore[arg-type]
 
     async def get_cart_items_for_order(self, user_id: int) -> list[CartItem]:
-        """Return raw CartItem list for order creation (Phase 5)."""
+        """Return raw CartItem list for order creation."""
         cart = await self.cart_repo.get_cart_by_user(user_id)
+        if cart is None:
+            return []
+        return cart.items
+
+    async def get_cart_items_for_order_locked(self, user_id: int) -> list[CartItem]:
+        """Return cart items with row lock (prevents double-order race)."""
+        cart = await self.cart_repo.get_cart_for_update(user_id)
         if cart is None:
             return []
         return cart.items

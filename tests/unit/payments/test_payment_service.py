@@ -124,14 +124,17 @@ def service(mock_payment_repo, mock_event_repo, mock_order_repo):
 
 
 async def test_create_checkout_success(service, mock_payment_repo, mock_order_repo):
-    """Checkout creates Stripe session and stores pending Payment."""
+    """Checkout inserts a pending payment record first, then calls Stripe."""
     order = _make_order()
     mock_order_repo.get_by_id.return_value = order
-    mock_payment_repo.get_by_order_id.return_value = None
+
+    # DB insert is called BEFORE Stripe; returns a payment with placeholder session_id
+    payment = _make_payment(stripe_session_id="pending")
+    mock_payment_repo.create.return_value = payment
+    # Provide a mock session object so flush() on payment.stripe_session_id works
+    mock_payment_repo.session = AsyncMock()
 
     mock_session = _make_stripe_session()
-    payment = _make_payment()
-    mock_payment_repo.create.return_value = payment
 
     with patch("src.payments.service.stripe.checkout.Session.create", return_value=mock_session):
         result = await service.create_checkout(order_id=1, user_id=1)
@@ -141,7 +144,8 @@ async def test_create_checkout_success(service, mock_payment_repo, mock_order_re
     mock_payment_repo.create.assert_called_once()
     call_kwargs = mock_payment_repo.create.call_args[1]
     assert call_kwargs["order_id"] == 1
-    assert call_kwargs["stripe_session_id"] == "cs_test_123"
+    # DB insert uses "pending" placeholder; Stripe session_id set after create()
+    assert call_kwargs["stripe_session_id"] == "pending"
 
 
 async def test_create_checkout_order_not_found(service, mock_order_repo):
@@ -171,10 +175,13 @@ async def test_create_checkout_order_not_pending(service, mock_order_repo):
 
 
 async def test_create_checkout_already_paid(service, mock_payment_repo, mock_order_repo):
-    """Checkout raises ConflictException when payment already exists for order."""
+    """Checkout raises ConflictException when DB insert fails due to duplicate order_id."""
+    from sqlalchemy.exc import IntegrityError
+
     order = _make_order()
     mock_order_repo.get_by_id.return_value = order
-    mock_payment_repo.get_by_order_id.return_value = _make_payment()
+    # Simulate unique constraint violation on order_id
+    mock_payment_repo.create.side_effect = IntegrityError(None, None, Exception("UNIQUE constraint failed"))
 
     with pytest.raises(ConflictException, match="payment already exists"):
         await service.create_checkout(order_id=1, user_id=1)
@@ -187,7 +194,7 @@ async def test_create_checkout_already_paid(service, mock_payment_repo, mock_ord
 
 async def test_process_webhook_completed(service, mock_payment_repo, mock_event_repo, mock_order_repo):
     """Completed checkout updates payment to completed and order to paid."""
-    mock_event_repo.exists.return_value = False
+    mock_event_repo.try_insert.return_value = True  # first time — not a duplicate
     payment = _make_payment(status=PaymentStatus.PENDING)
     mock_payment_repo.get_by_session_id.return_value = payment
     order = _make_order(status=OrderStatus.PENDING)
@@ -204,18 +211,18 @@ async def test_process_webhook_completed(service, mock_payment_repo, mock_event_
         payment, PaymentStatus.COMPLETED, payment_intent_id="pi_test_456"
     )
     mock_order_repo.update_status.assert_called_once_with(order, OrderStatus.PAID)
-    mock_event_repo.create.assert_called_once()
+    mock_event_repo.try_insert.assert_called_once_with("evt_test_001", "checkout.session.completed")
 
 
 async def test_process_webhook_duplicate_event(service, mock_event_repo, mock_payment_repo):
     """Duplicate event_id returns early without reprocessing."""
-    mock_event_repo.exists.return_value = True
+    mock_event_repo.try_insert.return_value = False  # already processed
 
     event = _make_stripe_event()
     await service.process_webhook_event(event)
 
     mock_payment_repo.update_status.assert_not_called()
-    mock_event_repo.create.assert_not_called()
+    mock_event_repo.try_insert.assert_called_once()
 
 
 # ---------------------------------------------------------------------------
@@ -223,11 +230,13 @@ async def test_process_webhook_duplicate_event(service, mock_event_repo, mock_pa
 # ---------------------------------------------------------------------------
 
 
-async def test_process_webhook_expired(service, mock_payment_repo, mock_event_repo):
+async def test_process_webhook_expired(service, mock_payment_repo, mock_event_repo, mock_order_repo):
     """Expired checkout session marks payment as failed."""
-    mock_event_repo.exists.return_value = False
+    mock_event_repo.try_insert.return_value = True  # first time — not a duplicate
     payment = _make_payment(status=PaymentStatus.PENDING)
     mock_payment_repo.get_by_session_id.return_value = payment
+    order = _make_order(status=OrderStatus.PENDING)
+    mock_order_repo.get_by_id.return_value = order
 
     event = _make_stripe_event(
         event_type="checkout.session.expired",
@@ -237,7 +246,7 @@ async def test_process_webhook_expired(service, mock_payment_repo, mock_event_re
     await service.process_webhook_event(event)
 
     mock_payment_repo.update_status.assert_called_once_with(payment, PaymentStatus.FAILED)
-    mock_event_repo.create.assert_called_once()
+    mock_event_repo.try_insert.assert_called_once()
 
 
 # ---------------------------------------------------------------------------

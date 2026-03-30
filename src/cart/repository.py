@@ -23,6 +23,21 @@ class CartRepository:
         result = await self.session.execute(stmt)
         return result.scalars().first()
 
+    async def get_cart_for_update(self, user_id: int) -> Cart | None:
+        """SELECT FOR UPDATE on cart row to prevent concurrent order creation."""
+        try:
+            stmt = (
+                select(Cart)
+                .where(Cart.user_id == user_id)
+                .with_for_update()
+                .options(selectinload(Cart.items).selectinload(CartItem.product))
+            )
+            result = await self.session.execute(stmt)
+        except Exception:
+            # SQLite fallback — no FOR UPDATE support
+            return await self.get_cart_by_user(user_id)
+        return result.scalars().first()
+
     async def get_or_create_cart(self, user_id: int) -> Cart:
         """Fetch existing cart or create a new one for the user."""
         cart = await self.get_cart_by_user(user_id)

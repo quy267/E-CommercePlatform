@@ -4,6 +4,7 @@ import uuid
 from decimal import Decimal
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.payments.models import Payment, PaymentStatus, ProcessedEvent
@@ -66,20 +67,20 @@ class ProcessedEventRepository:
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
-    async def exists(self, stripe_event_id: str) -> bool:
-        """Return True if the event has already been processed."""
-        stmt = select(ProcessedEvent.id).where(
-            ProcessedEvent.stripe_event_id == stripe_event_id
-        )
-        result = await self.session.execute(stmt)
-        return result.scalars().first() is not None
+    async def try_insert(self, stripe_event_id: str, event_type: str) -> bool:
+        """Atomic dedup: insert event, return True if inserted (first time).
 
-    async def create(self, stripe_event_id: str, event_type: str) -> ProcessedEvent:
-        """Record a processed event to prevent reprocessing."""
-        event = ProcessedEvent(
-            stripe_event_id=stripe_event_id,
-            event_type=event_type,
-        )
-        self.session.add(event)
-        await self.session.flush()
-        return event
+        On duplicate (IntegrityError), returns False. No TOCTOU race.
+        """
+        try:
+            event = ProcessedEvent(
+                stripe_event_id=stripe_event_id,
+                event_type=event_type,
+            )
+            self.session.add(event)
+            await self.session.flush()
+            return True
+        except IntegrityError:
+            # Duplicate — already processed by a concurrent request
+            await self.session.rollback()
+            return False

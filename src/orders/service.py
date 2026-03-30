@@ -84,7 +84,7 @@ class OrderService:
         self, user_id: int, data: CreateOrderRequest, *, user_email: str = "", user_name: str = ""
     ) -> OrderDetailResponse:
         """Create order from the user's cart. Snapshots prices, reserves stock, clears cart."""
-        cart_items = await self.cart_service.get_cart_items_for_order(user_id)
+        cart_items = await self.cart_service.get_cart_items_for_order_locked(user_id)
         if not cart_items:
             raise BadRequestException(detail="Cannot create order from an empty cart")
 
@@ -181,6 +181,10 @@ class OrderService:
         self, order_id: int, new_status: OrderStatus, *, user_email: str = "", user_name: str = ""
     ) -> OrderDetailResponse:
         """Admin: update order status; validates transition."""
+        if new_status == OrderStatus.PAID:
+            raise BadRequestException(
+                detail="Orders can only be marked PAID via payment webhook"
+            )
         order = await self.order_repo.get_by_id(order_id)
         if order is None:
             raise NotFoundException(detail=f"Order {order_id} not found")
