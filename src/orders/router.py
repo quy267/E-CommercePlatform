@@ -23,7 +23,9 @@ async def create_order(
     service: OrderService = Depends(get_order_service),
 ) -> OrderDetailResponse:
     """Create an order from the current user's cart."""
-    return await service.create_order(user.id, data)
+    return await service.create_order(
+        user.id, data, user_email=user.email, user_name=user.full_name or ""
+    )
 
 
 @router.get("", response_model=OrderListResponse)
