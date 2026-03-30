@@ -6,7 +6,9 @@ import stripe
 from sqlalchemy import select
 
 from src.core.config import settings
-from src.core.exceptions import BadRequestException, ConflictException, NotFoundException
+from src.core.exceptions import BadRequestException, ConflictException, ForbiddenException, NotFoundException
+from src.inventory.service import InventoryService
+from src.notifications.tasks import send_payment_confirmation
 from src.orders.models import OrderStatus
 from src.orders.repository import OrderRepository
 from src.payments.models import Payment, PaymentStatus
@@ -24,10 +26,12 @@ class PaymentService:
         payment_repo: PaymentRepository,
         event_repo: ProcessedEventRepository,
         order_repo: OrderRepository,
+        inventory_service: InventoryService | None = None,
     ) -> None:
         self.payment_repo = payment_repo
         self.event_repo = event_repo
         self.order_repo = order_repo
+        self.inventory_service = inventory_service
 
     # ------------------------------------------------------------------
     # Checkout
@@ -142,6 +146,18 @@ class PaymentService:
             logger.warning("checkout.session.completed: no payment for session %s", session_id)
             return
 
+        # Verify Stripe charged amount matches local payment record
+        stripe_amount_cents = session_obj.get("amount_total")
+        if stripe_amount_cents is not None:
+            expected_cents = int(payment.amount * 100)
+            if stripe_amount_cents != expected_cents:
+                logger.error(
+                    "Amount mismatch for payment %s: Stripe=%s, local=%s cents",
+                    payment.id, stripe_amount_cents, expected_cents,
+                )
+                await self.payment_repo.update_status(payment, PaymentStatus.FAILED)
+                return
+
         await self.payment_repo.update_status(
             payment,
             PaymentStatus.COMPLETED,
@@ -150,8 +166,34 @@ class PaymentService:
 
         order = await self.order_repo.get_by_id(payment.order_id)
         if order is not None and order.status == OrderStatus.PENDING:
+            # Confirm inventory reservations
+            if self.inventory_service and order.items:
+                for item in order.items:
+                    try:
+                        await self.inventory_service.confirm_reservation(
+                            item.product_id, item.quantity
+                        )
+                    except Exception:
+                        logger.warning(
+                            "Inventory confirmation skipped for product %s",
+                            item.product_id,
+                        )
             await self.order_repo.update_status(order, OrderStatus.PAID)
             logger.info("Order %s marked as paid via webhook", payment.order_id)
+
+            # Dispatch payment confirmation email (user email from payment metadata)
+            try:
+                send_payment_confirmation.delay(
+                    str(order.id),
+                    session_obj.get("customer_email", ""),
+                    session_obj.get("customer_details", {}).get("name", ""),
+                    str(payment.amount),
+                )
+            except Exception:
+                logger.warning(
+                    "Failed to dispatch payment confirmation for order %s",
+                    order.id,
+                )
 
     async def _handle_checkout_expired(self, session_obj: dict) -> None:
         """Mark payment as failed when checkout session expires."""
@@ -179,15 +221,22 @@ class PaymentService:
     # Query
     # ------------------------------------------------------------------
 
-    async def get_payment_status(self, order_id: int) -> PaymentResponse:
-        """Return the payment record for an order.
+    async def get_payment_status(
+        self, order_id: int, user_id: int, *, is_admin: bool = False
+    ) -> PaymentResponse:
+        """Return the payment record for an order. Owner or admin only.
 
         Raises:
             NotFoundException: no payment record for this order
+            ForbiddenException: user does not own the order
         """
         payment = await self.payment_repo.get_by_order_id(order_id)
         if payment is None:
             raise NotFoundException(detail=f"No payment found for order {order_id}")
+        if not is_admin:
+            order = await self.order_repo.get_by_id(order_id)
+            if order is None or order.user_id != user_id:
+                raise ForbiddenException(detail="Access denied")
         return PaymentResponse.model_validate(payment)
 
     # ------------------------------------------------------------------

@@ -260,7 +260,7 @@ async def test_get_payment_status_found(service, mock_payment_repo):
     payment.updated_at = datetime(2026, 1, 1)
     mock_payment_repo.get_by_order_id.return_value = payment
 
-    result = await service.get_payment_status(order_id=1)
+    result = await service.get_payment_status(order_id=1, user_id=1, is_admin=True)
     assert result.status == PaymentStatus.COMPLETED
     assert result.order_id == 1
 
@@ -270,7 +270,7 @@ async def test_get_payment_status_not_found(service, mock_payment_repo):
     mock_payment_repo.get_by_order_id.return_value = None
 
     with pytest.raises(NotFoundException, match="No payment found for order 99"):
-        await service.get_payment_status(order_id=99)
+        await service.get_payment_status(order_id=99, user_id=1, is_admin=True)
 
 
 # ---------------------------------------------------------------------------

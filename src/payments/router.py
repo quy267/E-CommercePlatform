@@ -3,7 +3,7 @@
 from fastapi import APIRouter, Depends, Request
 
 from src.auth.dependencies import get_current_active_user, require_admin
-from src.auth.models import User
+from src.auth.models import User, UserRole
 from src.core.config import settings
 from src.payments.dependencies import get_payment_service
 from src.payments.schemas import CheckoutRequest, CheckoutResponse, PaymentResponse, RefundResponse
@@ -46,8 +46,9 @@ async def get_payment(
     current_user: User = Depends(get_current_active_user),
     service: PaymentService = Depends(get_payment_service),
 ) -> PaymentResponse:
-    """Get payment status for an order."""
-    return await service.get_payment_status(order_id)
+    """Get payment status for an order. Owner or admin only."""
+    is_admin = current_user.role == UserRole.ADMIN
+    return await service.get_payment_status(order_id, current_user.id, is_admin=is_admin)
 
 
 @router.post("/{order_id}/refund", response_model=RefundResponse)
